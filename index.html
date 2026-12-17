@@ -429,6 +429,23 @@
     .color-dot.white { background: #f0f0f0; }
     .color-dot.black { background: #1e1e1e; }
 
+    .move-timer {
+      font-size: 13px;
+      font-weight: 800;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.1);
+      color: #ffffff;
+      font-variant-numeric: tabular-nums;
+      margin-left: 6px;
+    }
+
+    .move-timer.low {
+      background: rgba(224, 62, 62, 0.28);
+      color: #ff6b6b;
+      animation: pulse 0.8s infinite ease-in-out;
+    }
+
     /* Modals */
     .modal-backdrop {
       position: fixed;
@@ -701,6 +718,7 @@
         <div class="bottom-player-info">
           <span id="bottomColorDot" class="color-dot white"></span>
           <span id="bottomPlayerLabel">Вы (Белые)</span>
+          <span id="moveTimer" class="move-timer">1:00</span>
         </div>
         <div id="bottomCaptured" class="captured-row"></div>
       </section>
@@ -1621,6 +1639,33 @@
                 egB += wPawnFiles[f] === 0 ? 18 : 9;
               }
             }
+          } else if (pt === 2) {
+            const kr = [-2, -2, -1, -1, 1, 1, 2, 2];
+            const kf = [-1, 1, -2, 2, -2, 2, -1, 1];
+            let mob = 0;
+            for (let i = 0; i < 8; i++) {
+              const nr = r + kr[i], nf = f + kf[i];
+              if (nr >= 0 && nr < 8 && nf >= 0 && nf < 8) {
+                const t = board[(nr << 3) | nf];
+                if (t === 0 || pieceColor(t) !== c) mob++;
+              }
+            }
+            if (c === WHITE) { mgW += mob * 4; egW += mob * 4; }
+            else { mgB += mob * 4; egB += mob * 4; }
+          } else if (pt === 3) {
+            const dr = [-1, -1, 1, 1], df = [-1, 1, -1, 1];
+            let mob = 0;
+            for (let d = 0; d < 4; d++) {
+              let nr = r + dr[d], nf = f + df[d];
+              while (nr >= 0 && nr < 8 && nf >= 0 && nf < 8) {
+                const t = board[(nr << 3) | nf];
+                if (t === 0) mob++;
+                else { if (pieceColor(t) !== c) mob++; break; }
+                nr += dr[d]; nf += df[d];
+              }
+            }
+            if (c === WHITE) { mgW += mob * 4; egW += mob * 4; }
+            else { mgB += mob * 4; egB += mob * 4; }
           }
         }
 
@@ -1650,7 +1695,7 @@
       }
 
       // ==================== TRANSPOSITION TABLE & SEARCH ====================
-      const TT_SIZE = 1 << 18; // 262,144 entries
+      const TT_SIZE = 1 << 19; // 524,288 entries
       const TT_MASK = TT_SIZE - 1;
       const ttKeyHi = new Int32Array(TT_SIZE);
       const ttKeyLo = new Int32Array(TT_SIZE);
@@ -1800,6 +1845,12 @@
           }
         }
 
+        // Reverse Futility Pruning (RFP)
+        if (!inChk && depth <= 3 && ply > 0 && Math.abs(beta) < MATE_SCORE - 500) {
+          const ev = evaluate();
+          if (ev - 120 * depth >= beta) return ev;
+        }
+
         // Null Move Pruning
         if (allowNull && !inChk && depth >= 3 && ply > 0 && hasNonPawnMaterial(side)) {
           side ^= 1;
@@ -1872,7 +1923,12 @@
                 if (!moveIsCap(m)) {
                   KILLERS[ply * 2 + 1] = KILLERS[ply * 2];
                   KILLERS[ply * 2] = m;
-                  HISTORY[(side << 12) | (moveFrom(m) << 6) | moveTo(m)] += depth * depth;
+                  const hIdx = (side << 12) | (moveFrom(m) << 6) | moveTo(m);
+                  HISTORY[hIdx] += depth * depth;
+                  if (HISTORY[hIdx] > 100000) {
+                    const base = side << 12;
+                    for (let k = base; k < base + 4096; k++) HISTORY[k] >>= 1;
+                  }
                 }
                 break;
               }
@@ -2000,6 +2056,9 @@
       let lastMoveTo = -1;
       let pendingPromotion = null;
       let battleSpeechShown = false;
+      const MOVE_TIME_LIMIT = 60;
+      let moveTimeLeft = MOVE_TIME_LIMIT;
+      let moveTimerId = null;
 
       const boardGrid = document.getElementById("boardGrid");
       const boardWrapper = document.getElementById("boardWrapper");
@@ -2025,6 +2084,50 @@
       const toggleSound = document.getElementById("toggleSound");
       const toggleFlip = document.getElementById("toggleFlip");
       const flipRow = document.getElementById("flipRow");
+      const moveTimerEl = document.getElementById("moveTimer");
+
+      function stopMoveTimer() {
+        if (moveTimerId !== null) {
+          clearInterval(moveTimerId);
+          moveTimerId = null;
+        }
+      }
+
+      function renderMoveTimer() {
+        const sec = Math.max(0, moveTimeLeft);
+        const m = Math.floor(sec / 60);
+        const r = sec % 60;
+        moveTimerEl.textContent = m + ":" + (r < 10 ? "0" : "") + r;
+        moveTimerEl.classList.toggle("low", sec <= 10 && !gameOver);
+      }
+
+      function startMoveTimer() {
+        stopMoveTimer();
+        moveTimeLeft = MOVE_TIME_LIMIT;
+        renderMoveTimer();
+        if (gameOver) return;
+        moveTimerId = setInterval(() => {
+          if (gameOver || botThinking) {
+            stopMoveTimer();
+            return;
+          }
+          moveTimeLeft--;
+          renderMoveTimer();
+          if (moveTimeLeft <= 0) {
+            stopMoveTimer();
+            gameOver = true;
+            playSound("end");
+            if (gameMode === "ultra") {
+              const q = "ИЗИ ПОБЕДА! ДАЙТЕ СИЛЬНЕЙШЕГО!";
+              showSpeech(q, "win-bubble");
+              showGameOver("Время вышло!", "Вы не успели сделать ход за 1 минуту.", q, false);
+            } else {
+              const winnerName = side === WHITE ? "Победили Чёрные!" : "Победили Белые!";
+              showGameOver("Время вышло!", winnerName + " Лимит — 1 минута на ход.", null, false);
+            }
+          }
+        }, 1000);
+      }
 
       function showSpeech(text, type) {
         botSpeech.textContent = text;
@@ -2077,6 +2180,7 @@
 
         renderBoard();
         updateStatus();
+        startMoveTimer();
       }
 
       function getCapturedPieces() {
@@ -2240,40 +2344,46 @@
         const legal = generateLegalMoves();
         if (legal.length === 0) {
           gameOver = true;
+          stopMoveTimer();
           playSound("end");
           if (inCheck(side)) {
             const winner = side ^ 1;
             if (gameMode === "ultra") {
               if (winner === BLACK) {
-                showSpeech("ИЗИ ПОБЕДА ДАЙТЕ СИЛЬНЕЙШЕГО", "win-bubble");
-                showGameOver("Поражение", "Ультра Бот поставил вам мат.", "ИЗИ ПОБЕДА ДАЙТЕ СИЛЬНЕЙШЕГО", false);
+                const q = "ИЗИ ПОБЕДА! ДАЙТЕ СИЛЬНЕЙШЕГО!";
+                showSpeech(q, "win-bubble");
+                showGameOver("МАТ! Поражение", "Ультра Бот поставил вам мат.", q, false);
               } else {
-                showSpeech("Э. ЭТО НЕВОЗМОЭНО КАК КТО ТЫ ВОИН", "lose-bubble");
-                showGameOver("Победа!", "Вы одолели Ультра Бота!", "Э. ЭТО НЕВОЗМОЭНО КАК КТО ТЫ ВОИН", true);
+                const q = "Э... ЭТО НЕВОЗМОЖНО! КАК? КТО ТЫ, ВОИН?!";
+                showSpeech(q, "lose-bubble");
+                showGameOver("МАТ! Победа!", "Вы одолели Ультра Бота!", q, true);
               }
             } else {
-              showGameOver("Мат!", winner === WHITE ? "Победили Белые!" : "Победили Чёрные!", null, false);
+              showGameOver("МАТ!", winner === WHITE ? "Победили Белые!" : "Победили Чёрные!", null, false);
             }
           } else {
-            showGameOver("Пат", "Ничья — нет доступных ходов.", null, false);
+            showGameOver("ПАТ!", "Ничья — нет доступных ходов.", null, false);
           }
           return true;
         }
 
         if (halfMove >= 100) {
           gameOver = true;
+          stopMoveTimer();
           playSound("end");
           showGameOver("Ничья", "Правило 50 ходов без взятий и ходов пешками.", null, false);
           return true;
         }
         if (isThreefoldRepetition()) {
           gameOver = true;
+          stopMoveTimer();
           playSound("end");
           showGameOver("Ничья", "Троекратное повторение позиции.", null, false);
           return true;
         }
         if (isInsufficientMaterial()) {
           gameOver = true;
+          stopMoveTimer();
           playSound("end");
           showGameOver("Ничья", "Недостаточно материала для мата.", null, false);
           return true;
@@ -2318,20 +2428,21 @@
         if (checkGameEnd()) return;
 
         if (gameMode === "ultra" && side === BLACK) {
+          stopMoveTimer();
           botThinking = true;
           updateStatus();
 
           // In-battle speech trigger
           if (!battleSpeechShown && (fullMove >= 3 || isCap)) {
             battleSpeechShown = true;
-            showSpeech("МНЕ НРАВИТСЯ ТВОЙ АЛГОритм", "");
+            showSpeech("МНЕ НРАВИТСЯ ТВОЙ АЛГОРИТМ", "");
           } else if (fullMove > 4 && Math.random() < 0.22) {
-            showSpeech("МНЕ НРАВИТСЯ ТВОЙ АЛГОритм", "");
+            showSpeech("МНЕ НРАВИТСЯ ТВОЙ АЛГОРИТМ", "");
           }
 
           setTimeout(() => {
             if (gameOver || gameMode !== "ultra" || side !== BLACK) return;
-            const res = findBestMove(2200);
+            const res = findBestMove(2800);
             botThinking = false;
             if (res.move) {
               const botCap = moveIsCap(res.move);
@@ -2347,8 +2458,10 @@
             }
             renderBoard();
             updateStatus();
-            checkGameEnd();
+            if (!checkGameEnd()) startMoveTimer();
           }, 80);
+        } else {
+          startMoveTimer();
         }
       }
 
@@ -2486,6 +2599,7 @@
 
       // ==================== UI BUTTON HANDLERS ====================
       document.getElementById("btnModeMenu").addEventListener("click", () => {
+        stopMoveTimer();
         modeModal.classList.remove("hidden");
       });
 
